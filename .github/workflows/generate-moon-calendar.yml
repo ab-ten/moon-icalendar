@@ -4,75 +4,190 @@ on:
   workflow_dispatch:  # 手動実行用
     inputs:
       year:
-        description: '生成する年（空白の場合は現在の年）'
+        description: '生成する年（空白の場合は翌年）'
         required: false
         type: string
-  schedule:
-    - cron: '0 0 1 12 *'  # 毎年12月1日に実行
+
+concurrency:
+  group: moon-calendar-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   generate-and-release:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+
     permissions:
       contents: write  # リリース作成に必要な権限
       id-token: write  # attest-build-provenance で必要
       attestations: write  # attest-build-provenance で必要
+
     steps:
+      - name: 実行対象ブランチを確認
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/master" ]]; then
+            echo "::error::This workflow must run on the master branch."
+            exit 1
+          fi
+
+      - name: 対象年を決定
+        id: determine-year
+        env:
+          INPUT_YEAR: ${{ inputs.year }}
+        run: |
+          if [[ -z "$INPUT_YEAR" ]]; then
+            year=$(( $(TZ=Asia/Tokyo date +%Y) + 1 ))
+          else
+            year="$INPUT_YEAR"
+          fi
+
+          if [[ ! "$year" =~ ^[1-9][0-9]{3}$ || "$year" == "9999" ]]; then
+            echo "::error::Invalid target year."
+            exit 1
+          fi
+
+          echo "target_year=$year" >> "$GITHUB_OUTPUT"
+          echo "release_tag=release-$year" >> "$GITHUB_OUTPUT"
+          echo "calendar_file=moon_phases_$year.ics" >> "$GITHUB_OUTPUT"
+          echo "Target year: $year"
+
+      - name: リリース状態を確認
+        id: check-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.determine-year.outputs.release_tag }}
+          CALENDAR_FILE: ${{ steps.determine-year.outputs.calendar_file }}
+        run: |
+          releases=$(gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+
+          matches=$(jq -c --arg tag "$RELEASE_TAG" \
+            '[.[][] | select(.tag_name == $tag)]' \
+            <<< "$releases")
+
+          count=$(jq 'length' <<< "$matches")
+
+          if [[ "$count" == "0" ]]; then
+            echo "Release not found: $RELEASE_TAG"
+            echo "needs_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$count" != "1" ]]; then
+            echo "::error::Multiple releases found: $RELEASE_TAG"
+            exit 1
+          fi
+
+          if jq -e \
+            --arg calendar "$CALENDAR_FILE" \
+            --arg bundle "$CALENDAR_FILE.sigstore" \
+            '.[0] |
+              (.draft == false) and
+              (.prerelease == false) and
+              any(.assets[];
+                .name == $calendar and
+                .state == "uploaded" and
+                .size > 0) and
+              any(.assets[];
+                .name == $bundle and
+                .state == "uploaded" and
+                .size > 0)' \
+            <<< "$matches" > /dev/null; then
+            echo "Release already published: $RELEASE_TAG"
+            echo "needs_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Incomplete release: $RELEASE_TAG"
+            exit 1
+          fi
+
       - name: リポジトリをチェックアウト
+        if: steps.check-release.outputs.needs_release == 'true'
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: リリースタグの重複を確認
+        if: steps.check-release.outputs.needs_release == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.determine-year.outputs.release_tag }}
+        run: |
+          if git ls-remote --exit-code --refs origin \
+            "refs/tags/$RELEASE_TAG" > /dev/null; then
+            echo "::error::Tag exists without a release: $RELEASE_TAG"
+            exit 1
+          else
+            status=$?
+            if [[ "$status" != "2" ]]; then
+              echo "::error::Failed to check existing tags."
+              exit 1
+            fi
+          fi
 
       - name: Pythonセットアップ
+        if: steps.check-release.outputs.needs_release == 'true'
         uses: actions/setup-python@v4
         with:
           python-version: '3.x'
 
-      - name: 現在の年を取得
-        id: get-current-year
-        run: echo "current_year=$(date +%Y)" >> $GITHUB_OUTPUT
-
-      - name: 翌年を計算
-        id: get-next-year
-        run: echo "next_year=$(( $(date +%Y) + 1 ))" >> $GITHUB_OUTPUT
-
-      - name: 対象年を決定
-        id: determine-year
-        run: |
-          if [ "${{ github.event_name }}" = "schedule" ]; then
-            # スケジュール実行の場合は翌年のカレンダーを生成
-            echo "target_year=${{ steps.get-next-year.outputs.next_year }}" >> $GITHUB_OUTPUT
-          elif [ -n "${{ github.event.inputs.year }}" ]; then
-            # 手動実行で年が指定されている場合はその年を使用
-            echo "target_year=${{ github.event.inputs.year }}" >> $GITHUB_OUTPUT
-          else
-            # 手動実行で年が指定されていない場合は現在の年を使用
-            echo "target_year=${{ steps.get-current-year.outputs.current_year }}" >> $GITHUB_OUTPUT
-          fi
-
       - name: 月齢カレンダー生成
-        id: generate-calendar
+        if: steps.check-release.outputs.needs_release == 'true'
+        env:
+          YEAR: ${{ steps.determine-year.outputs.target_year }}
+          CALENDAR_FILE: ${{ steps.determine-year.outputs.calendar_file }}
         run: |
-          python moon-icalendar-gen.py ${{ steps.determine-year.outputs.target_year }}
-          echo "calendar_file=moon_phases_${{ steps.determine-year.outputs.target_year }}.ics" >> $GITHUB_OUTPUT
+          python moon-icalendar-gen.py "$YEAR"
+          test -s "$CALENDAR_FILE"
 
       - name: provenance 作成
-        uses: actions/attest-build-provenance@v2
+        if: steps.check-release.outputs.needs_release == 'true'
         id: attest-provenance
+        uses: actions/attest-build-provenance@v2
         with:
-          subject-path: ${{ steps.generate-calendar.outputs.calendar_file }}
+          subject-path: ${{ steps.determine-year.outputs.calendar_file }}
 
       - name: 証明書バンドルリネーム
-        run: cp "$ATTESTATION" "${{ steps.generate-calendar.outputs.calendar_file }}.sigstore"
+        if: steps.check-release.outputs.needs_release == 'true'
         env:
-          ATTESTATION: "${{ steps.attest-provenance.outputs.bundle-path }}"
+          ATTESTATION: ${{ steps.attest-provenance.outputs.bundle-path }}
+          CALENDAR_FILE: ${{ steps.determine-year.outputs.calendar_file }}
+        run: |
+          cp "$ATTESTATION" "$CALENDAR_FILE.sigstore"
+          test -s "$CALENDAR_FILE.sigstore"
 
       - name: リリース作成
-        # 同じリリースがすでに存在していたらエラーにする
+        if: steps.check-release.outputs.needs_release == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           YEAR: ${{ steps.determine-year.outputs.target_year }}
+          RELEASE_TAG: ${{ steps.determine-year.outputs.release_tag }}
+          CALENDAR_FILE: ${{ steps.determine-year.outputs.calendar_file }}
         run: |
-          gh release create "release-${YEAR}" \
+          gh release create "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
             --title "${YEAR}年月齢カレンダー" \
             --notes "月齢カレンダー ${YEAR}年版" \
-            "${{ steps.generate-calendar.outputs.calendar_file }}" \
-            "${{ steps.generate-calendar.outputs.calendar_file }}.sigstore"
+            "$CALENDAR_FILE" \
+            "$CALENDAR_FILE.sigstore"
+
+      - name: 実行結果を記録
+        env:
+          YEAR: ${{ steps.determine-year.outputs.target_year }}
+          NEEDS_RELEASE: ${{ steps.check-release.outputs.needs_release }}
+        run: |
+          if [[ "$NEEDS_RELEASE" == "true" ]]; then
+            result="Published"
+          else
+            result="Already published (skipped)"
+          fi
+
+          {
+            echo "## Moon calendar release"
+            echo ""
+            echo "- Target year: $YEAR"
+            echo "- Result: $result"
+          } >> "$GITHUB_STEP_SUMMARY"
