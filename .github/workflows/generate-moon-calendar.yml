@@ -106,7 +106,7 @@ jobs:
 
       - name: リポジトリをチェックアウト
         if: steps.check-release.outputs.needs_release == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -129,7 +129,7 @@ jobs:
 
       - name: Pythonセットアップ
         if: steps.check-release.outputs.needs_release == 'true'
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v7
         with:
           python-version: '3.x'
 
@@ -145,7 +145,7 @@ jobs:
       - name: provenance 作成
         if: steps.check-release.outputs.needs_release == 'true'
         id: attest-provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest@v4
         with:
           subject-path: ${{ steps.determine-year.outputs.calendar_file }}
 
