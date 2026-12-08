@@ -9,7 +9,7 @@ on:
         type: string
 
 concurrency:
-  group: moon-calendar-release
+  group: moon-calendar-release-v2
   cancel-in-progress: false
 
 defaults:
